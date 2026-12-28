@@ -10,7 +10,7 @@ import time
 
 from ..adapters.telegram import Button
 from ..calibration import calibration_report, format_report
-from ..runner import Runner
+from ..runner import ApprovalAlreadyClaimed, Runner
 
 Reply = tuple[str, list[Button] | None]
 
@@ -24,8 +24,13 @@ def _decide(runner: Runner, approval_id: int, approved: bool, who: str) -> str:
     approval = runner.store.decide_approval(approval_id, approved, who)
     if approval is None:
         return f"aprovação #{approval_id} não existe"
+    if approval["status"] != ("approved" if approved else "rejected"):
+        # outro clique ou worker chegou entre a leitura e a decisão
+        return f"aprovação #{approval_id} já está {approval['status']}"
     try:
         final = runner.resume_item(approval)
+    except ApprovalAlreadyClaimed:
+        return f"#{approval_id} {'aprovada' if approved else 'rejeitada'}; outro worker já está aplicando"
     except Exception as exc:
         return f"#{approval_id} {'aprovada' if approved else 'rejeitada'}, mas a retomada falhou: {exc}"
     verb = "aprovada" if approved else "rejeitada"

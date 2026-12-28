@@ -393,6 +393,24 @@ class Store:
         approval["decided_status"] = decided_status  # o runner precisa saber se foi aprovada
         return approval
 
+    def claim_approval(self, approval_id: int) -> dict[str, Any] | None:
+        """Reserva atomicamente uma aprovação decidida específica (approved/rejected -> applying).
+
+        Devolve `None` se ela não está decidida ou se outro processo a reservou antes.
+        """
+        for decided_status in CLAIMABLE_APPROVALS:
+            with self.engine.begin() as conn:
+                result = conn.execute(update(approvals).where(
+                    (approvals.c.id == approval_id) & (approvals.c.status == decided_status)
+                ).values(status="applying"))
+            if result.rowcount == 1:
+                approval = self.get_approval(approval_id)
+                if approval is None:  # apagada entre a reserva e a leitura (expurgo)
+                    return None
+                approval["decided_status"] = decided_status
+                return approval
+        return None
+
     def decide_approval(self, approval_id: int, approved: bool, decided_by: str) -> dict[str, Any] | None:
         with self.engine.begin() as conn:
             conn.execute(update(approvals).where(

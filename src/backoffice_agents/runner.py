@@ -27,6 +27,10 @@ from .tracing import configure_tracing, run_config
 TERMINAL = {"sent", "escalated", "discarded", "failed"}
 
 
+class ApprovalAlreadyClaimed(RuntimeError):
+    """A aprovação não está disponível: outro processo já a reservou ou aplicou."""
+
+
 @dataclass
 class Runner:
     settings: Settings
@@ -85,19 +89,22 @@ class Runner:
     def resume_item(self, approval: dict[str, Any]) -> dict[str, Any]:
         """Retoma um item a partir de uma aprovação decidida.
 
-        Aceita a aprovação em `approved`/`rejected` (marca `applying` aqui) ou já reservada por
-        `claim_next_approval` (vem com `decided_status`).
+        Aceita a aprovação em `approved`/`rejected` (reservada aqui) ou já reservada por
+        `claim_next_approval` (vem com `decided_status`). Só quem reserva executa a ação: se outro
+        processo reservou antes, levanta `ApprovalAlreadyClaimed` sem repetir o efeito.
         """
+        if "decided_status" not in approval:
+            # marcador em disco: se morrer no meio, a retomada vira escalada, não repetição
+            claimed = self.store.claim_approval(approval["id"])
+            if claimed is None:
+                raise ApprovalAlreadyClaimed(approval["id"])
+            approval = claimed
         item = self.store.get_item(approval["item_id"])
         if item is None or not item["state"]:
             raise KeyError(approval["item_id"])
-        decided = approval.get("decided_status") or approval["status"]
         state = dict(item["state"])
         state["approval"] = {"id": approval["id"], "kind": approval["kind"],
-                             "approved": decided == "approved"}
-        if approval["status"] != "applying":
-            # marcador em disco: se morrer no meio, a retomada vira escalada, não repetição
-            self.store.set_approval_status(approval["id"], "applying")
+                             "approved": approval["decided_status"] == "approved"}
         result = self._invoke(approval["item_id"], state)
         self.store.mark_approval_applied(approval["id"])
         return result

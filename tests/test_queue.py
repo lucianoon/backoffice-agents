@@ -86,3 +86,68 @@ def test_postgres_claims(settings):
     claimed = store.claim_next(max_attempts=3)
     assert claimed is not None and claimed["status"] == "processing"
     store.set_item_state("pg-1", "sent", {})
+
+
+def test_claim_approval_is_exclusive_with_worker_claim(settings):
+    w1, w2 = _two_stores(settings)
+    w1.upsert_item("i", "email", "awaiting_approval", {"subject": "i"})
+    approval_id = w1.create_approval("i", "tool", {"tool": "erp_cancel_order"}, None)
+    assert w1.claim_approval(approval_id) is None      # ainda pendente: nada a reservar
+    w1.decide_approval(approval_id, True, "op")
+
+    claimed = w1.claim_approval(approval_id)
+    assert claimed["status"] == "applying" and claimed["decided_status"] == "approved"
+    assert w2.claim_approval(approval_id) is None
+    assert w2.claim_next_approval() is None
+
+
+def _awaiting_cancel(make_runner, settings):
+    from conftest import ingest_only, tool_call
+    from langchain_core.messages import AIMessage
+
+    settings.telegram_mock_auto_approve = False
+    runner = make_runner([
+        tool_call("erp_cancel_order", {"order_id": "PED-78410", "reason": "x"}, "c1"),
+        AIMessage(content="Olá Ana, seu pedido PED-78410 foi cancelado.\nEquipe de Atendimento"),
+    ], jev_overrides={"category": ("cancelamento", 0.9), "needs_human": 0.3})
+    ingest_only(runner, "email:em-004")
+    runner.process_item("email:em-004")
+    return runner, runner.store.list_approvals("pending")[0]["id"]
+
+
+def test_worker_claim_between_telegram_decision_and_resume_runs_once(make_runner, settings, monkeypatch):
+    """O worker reserva a aprovação logo após o clique: o bot não pode executar a ação de novo."""
+    from backoffice_agents.channels.telegram_bot import _decide
+
+    runner, approval_id = _awaiting_cancel(make_runner, settings)
+    decide = runner.store.decide_approval
+    taken = {}
+
+    def decide_then_lose_race(*args):
+        decided = decide(*args)
+        taken.update(Store(settings.db_url, worker_id="w2").claim_next_approval())
+        return decided
+
+    monkeypatch.setattr(runner.store, "decide_approval", decide_then_lose_race)
+    reply = _decide(runner, approval_id, True, "op")
+    assert "outro worker já está aplicando" in reply
+    assert runner.adapters.erp.get_order("PED-78410").status == "aguardando_pagamento"  # o bot não executou
+
+    assert runner.resume_item(taken)["status"] == "sent"      # quem reservou executa
+    assert runner.adapters.erp.get_order("PED-78410").status == "cancelado"
+    assert len(runner.adapters.email.sent) == 1
+
+
+def test_conflicting_click_reports_the_decision_that_won(make_runner, settings, monkeypatch):
+    from backoffice_agents.channels.telegram_bot import _decide
+
+    runner, approval_id = _awaiting_cancel(make_runner, settings)
+    decide = runner.store.decide_approval
+
+    def other_operator_first(target, approved, who):
+        decide(target, False, "outra pessoa")
+        return decide(target, approved, who)
+
+    monkeypatch.setattr(runner.store, "decide_approval", other_operator_first)
+    assert _decide(runner, approval_id, True, "op") == f"aprovação #{approval_id} já está rejected"
+    assert runner.adapters.erp.get_order("PED-78410").status == "aguardando_pagamento"
